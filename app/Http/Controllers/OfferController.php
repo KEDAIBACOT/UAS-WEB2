@@ -11,7 +11,7 @@ use Illuminate\Support\Facades\DB;
 
 class OfferController extends Controller
 {
-    // Halaman "Tawaran Masuk" — daftar offer pending pada produk milik user
+    // Halaman "Tawaran Masuk" — daftar offer pending pada produk milik user (sisi seller)
     public function index()
     {
         $offers = Offer::whereHas('product', function ($query) {
@@ -33,7 +33,7 @@ class OfferController extends Controller
         return view('offers.index', compact('offers'));
     }
 
-    // Ajukan tawaran baru pada suatu produk
+    // Ajukan tawaran baru pada suatu produk (selalu diajukan oleh buyer, offer "akar"/root)
     public function store(Request $request, Product $product)
     {
         if ($product->user_id === Auth::id()) {
@@ -53,19 +53,21 @@ class OfferController extends Controller
             'buyer_id' => Auth::id(),
             'offered_price' => $validated['offered_price'],
             'status' => 'pending',
+            'offered_by' => 'buyer',
         ]);
 
         return back()->with('success', 'Tawaran berhasil diajukan!');
     }
 
-    // Penjual menerima tawaran -> logika inti sesuai PRD
+    // Menerima tawaran -> logika inti sesuai PRD.
+    // Bisa dipakai seller (menerima offer buyer) maupun buyer (menerima counter-offer seller).
     public function accept(Offer $offer)
     {
-        $product = $offer->product;
-
-        if ($product->user_id !== Auth::id()) {
+        if (! $offer->isRespondableBy(Auth::user())) {
             abort(403, 'Anda tidak memiliki akses untuk merespon tawaran ini.');
         }
+
+        $product = $offer->product;
 
         if ($product->status !== 'available') {
             return back()->with('error', 'Produk ini sudah tidak tersedia.');
@@ -94,13 +96,17 @@ class OfferController extends Controller
                 ->update(['status' => 'rejected']);
         });
 
-        return redirect()->route('offers.index')->with('success', 'Tawaran diterima, transaksi selesai!');
+        $redirectRoute = Auth::id() === $product->user_id ? 'offers.index' : 'transactions.index';
+
+        return redirect()->route($redirectRoute)->with('success', 'Tawaran diterima, transaksi selesai!');
     }
 
-    // Penjual menolak tawaran
+    // Menolak tawaran. Bisa dipakai seller maupun buyer.
+    // Menolak TIDAK menutup negosiasi untuk produk ini — buyer tetap bisa
+    // mengajukan tawaran baru (root offer baru) ke produk yang sama nantinya.
     public function reject(Offer $offer)
     {
-        if ($offer->product->user_id !== Auth::id()) {
+        if (! $offer->isRespondableBy(Auth::user())) {
             abort(403, 'Anda tidak memiliki akses untuk merespon tawaran ini.');
         }
 
@@ -109,10 +115,11 @@ class OfferController extends Controller
         return back()->with('success', 'Tawaran ditolak.');
     }
 
-    // Penjual memberi tawaran balik (counter-offer)
+    // Memberi tawaran balik (counter-offer). Bisa dipakai seller maupun buyer,
+    // sehingga negosiasi bisa bolak-balik (berjenjang) sampai salah satu pihak accept/reject.
     public function counter(Request $request, Offer $offer)
     {
-        if ($offer->product->user_id !== Auth::id()) {
+        if (! $offer->isRespondableBy(Auth::user())) {
             abort(403, 'Anda tidak memiliki akses untuk merespon tawaran ini.');
         }
 
@@ -120,7 +127,9 @@ class OfferController extends Controller
             'offered_price' => 'required|numeric|min:1',
         ]);
 
-        DB::transaction(function () use ($offer, $validated) {
+        $respondingAsSeller = Auth::id() === $offer->product->user_id;
+
+        DB::transaction(function () use ($offer, $validated, $respondingAsSeller) {
             $offer->update(['status' => 'countered']);
 
             Offer::create([
@@ -129,6 +138,7 @@ class OfferController extends Controller
                 'offered_price' => $validated['offered_price'],
                 'status' => 'pending',
                 'parent_offer_id' => $offer->id,
+                'offered_by' => $respondingAsSeller ? 'seller' : 'buyer',
             ]);
         });
 
